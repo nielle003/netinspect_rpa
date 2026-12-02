@@ -1,0 +1,39 @@
+services:
+  app:
+    build: .
+    init: true            # cleans up zombie browser processes
+    ipc: host             # stops Chromium crashing from low shared memory
+    restart: "no"         # it's a batch run, not a server
+    ports:
+      - "127.0.0.1:6080:6080"   # watch the browser at http://localhost:6080 (only from this PC)
+    env_file: .env        # your normal .env (NI_USER_ID, NI_PASSWORD, DB_TABLE, ...)
+    # DB_HOST etc. come straight from .env (the server's LAN IP works as is)
+    environment:          # these OVERRIDE the same names in .env, only inside Docker
+      INTERACTIVE: "false"            # no input() prompts in a container
+      KEEP_OPEN: "false"              # otherwise it sleeps forever at the end
+      SESSION_FILE: /app/data/ni_session.json
+      LOG_DIR: /app/logs
+      CERT_FOLDER: /certs
+      DOCUMENT_ROOT: "/www/Document Management System/Net Inspect Drawing Folder/For Upload"
+      WINDOW_SIZE: "1920,1080"
+      TZ: Asia/Manila
+    volumes:
+      - ./logs:/app/logs
+      - ./screenshots:/app/screenshots
+      - ./data:/app/data
+      - coc_documents:/certs:ro     # COC PDFs share
+      - www_html:/www:ro            # parent share that holds the Documents folder
+
+volumes:
+  coc_documents:
+    driver: local
+    driver_opts:
+      type: cifs
+      device: "//192.168.254.163/www/html/V4/cocprint/coc_documents"
+      o: "guest,vers=3.0,ro"
+  www_html:
+    driver: local
+    driver_opts:
+      type: cifs
+      device: "//192.168.254.163/www/html"
+      o: "guest,vers=3.0,ro"
