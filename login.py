@@ -482,6 +482,13 @@ def _on_snackbar(text, kind="", html="", url=""):
         label = "SNACKBAR ERROR" if is_error else f"SNACKBAR {kind.upper()}"
         if is_error:
             _LOG["snackbars"] += 1
+            try:
+                import form1  # shared copy, same trick as _record_interruption
+
+                form1.STAGE["toast_errors"] = form1.STAGE.get("toast_errors", 0) + 1
+                form1.STAGE["toast_text"] = text
+            except Exception:
+                pass
         print(f"  [{label}] {text}")
         fh = _log_target()
         if fh and html:  # the raw element goes only in the file
@@ -746,12 +753,35 @@ def _record_interruption(reason, stopped, resumed, seconds):
         pass
 
 
+def _share_ok():
+    """The Documents folder is on a network share. It can stay unreachable for a while after the wifi is back
+    (Windows has to reconnect to it), so it is checked too. Skipped when documents are not used."""
+    try:
+        import document
+    except Exception:
+        return True
+    try:
+        if not document.FILL_DOCUMENTS:
+            return True
+        os.listdir(document.DOCUMENT_ROOT)
+        return True
+    except Exception:
+        return False
+
+
+def _state_text(net, db, share):
+    return (
+        f"internet {'OK' if net else 'DOWN'}, database {'OK' if db else 'DOWN'}, "
+        f"documents folder {'OK' if share else 'DOWN'}"
+    )
+
+
 def wait_until_online(reason=""):
-    """Block until the internet (Net-Inspect) AND the database both answer.
+    """Block until the internet (Net-Inspect), the database AND the documents folder all answer.
     Writes an INTERRUPTED line (when it stopped) and a RESUMED line (when it came back) to the screen and the log.
     """
-    net, db = _internet_ok(), _db_ok()
-    if net and db:
+    net, db, share = _internet_ok(), _db_ok(), _share_ok()
+    if net and db and share:
         print(
             f"  (connection check OK at {datetime.now():%H:%M:%S} - {reason or 'error'}: "
             "the failure was not a lost connection; repeating the step)"
@@ -761,20 +791,20 @@ def wait_until_online(reason=""):
     start = time.time()
     print(
         f"\n  *** INTERRUPTED {stopped:%Y-%m-%d %H:%M:%S} | {reason or 'error'} | "
-        f"internet {'OK' if net else 'DOWN'}, database {'OK' if db else 'DOWN'} ***"
+        f"{_state_text(net, db, share)} ***"
     )
     last_msg = 0
     while True:
         time.sleep(5)
-        net, db = _internet_ok(), _db_ok()
-        if net and db:
+        net, db, share = _internet_ok(), _db_ok(), _share_ok()
+        if net and db and share:
             break
         waited = int(time.time() - start)
         if waited - last_msg >= 30:
             last_msg = waited
             print(
-                f"  Still waiting ({reason or 'error'}): internet {'OK' if net else 'DOWN'}, "
-                f"database {'OK' if db else 'DOWN'} - {_fmt_secs(waited)} so far..."
+                f"  Still waiting ({reason or 'error'}): {_state_text(net, db, share)} "
+                f"- {_fmt_secs(waited)} so far..."
             )
     resumed = datetime.now()
     seconds = time.time() - start

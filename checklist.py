@@ -5,9 +5,11 @@ from playwright.sync_api import TimeoutError as PWTimeout
 
 from form1 import (
     SAVE_FAIR_DELAY,
+    STAGE,
     click_nav,
     click_unsaved_modal_save,
     find_clickable,
+    is_ni_api,
     stage_done,
     stage_mark,
     stage_wait,
@@ -254,13 +256,15 @@ def save_checklist(page, part_number):
 
     def is_save_call(r):
         try:
-            return (
-                r.request.method in ("POST", "PUT", "PATCH")
-                and "net-inspect.com" in r.url
-            )
+            return r.request.method in ("POST", "PUT", "PATCH") and is_ni_api(r.url)
         except Exception:
             return False
 
+    failed_before = len(STAGE.get("api_failed", []))
+    _pause = int(env_str("TEST_PAUSE_BEFORE_CHECKLIST_SAVE", "0") or 0)
+    if _pause:
+        print(f"  TEST PAUSE: {_pause}s - turn the wifi OFF now.")
+        page.wait_for_timeout(_pause * 1000)
     clicked, got = False, None
     try:
         with page.expect_response(is_save_call, timeout=8000) as info:
@@ -285,6 +289,14 @@ def save_checklist(page, part_number):
         page.wait_for_timeout(int(SAVE_FAIR_DELAY * 1000))
     handle_unsaved_modal(page, "after clicking Save on the Checklist")
     # New Vincent Code End: November 4, 2026
+
+    new_fail = STAGE.get("api_failed", [])[failed_before:]
+    if new_fail:
+        print(
+            f"  Checklist: Save request(s) FAILED (network?): {new_fail[:3]}; NOT signing."
+        )
+        save_screenshot(page, f"checklist_save_netfail_{part_number}")
+        return False
 
     if got is not None:
         print(f"  Save request: {got.request.method} HTTP {got.status}")
@@ -849,13 +861,11 @@ def _sign_complete_attempt(page, ctx, part, na_set):
     # Click COMPLETE and watch the server call it triggers (a 4xx/5xx means it was NOT completed).
     def _is_write(r):
         try:
-            return (
-                r.request.method in ("POST", "PUT", "PATCH")
-                and "net-inspect.com" in r.url
-            )
+            return r.request.method in ("POST", "PUT", "PATCH") and is_ni_api(r.url)
         except Exception:
             return False
 
+    failed_before = len(STAGE.get("api_failed", []))
     got = None
     try:
         with page.expect_response(_is_write, timeout=10000) as info:
@@ -864,6 +874,11 @@ def _sign_complete_attempt(page, ctx, part, na_set):
     except PWTimeout:
         print("  (no request seen within 10 s after COMPLETE CHECKLIST)")
     print("Clicked COMPLETE CHECKLIST.")
+    new_fail = STAGE.get("api_failed", [])[failed_before:]
+    if new_fail:
+        print(f"  Checklist: COMPLETE request FAILED (network?): {new_fail[:3]}")
+        save_screenshot(page, f"checklist_complete_netfail_{part.number}")
+        return False
     if got is not None:
         print(
             f"  Complete request: {got.request.method} {got.url} -> HTTP {got.status}"

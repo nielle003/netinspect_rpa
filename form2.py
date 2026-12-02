@@ -905,6 +905,7 @@ def fill_form2_processes(page, part_number, lot_number):
         # )
         page.wait_for_timeout(150)
 
+    stage_data("f2_proc_expected", list)[:] = expected  # kept for the repair after a failed save
     failed = verify_process_cells(ctx, expected)
     press_escape(page)
     save_screenshot(page, f"form2_processes_{part_number}")
@@ -974,6 +975,50 @@ def _remove_watcher(page, watcher):
 _SAVED = ("FAIR_SAVED", "FAIR_SAVED_UNVERIFIED")
 
 
+def repair_form2_after_failed_save(page, part, lot):
+    """After a failed save Net-Inspect can 'forget' what it still had to send, so the next SAVE FAIR sends
+    nothing and the form looks saved. Reload Form 2, compare with what the server kept, retype what is
+    missing, and save again."""
+    print("  Form 2: a save failed earlier. Reloading to check what the server really kept...")
+    page.reload()
+    settle(page)
+    ctx = find_frame_with_text(page, "ADD PROCESS", timeout=patient(20))
+    if ctx is None:
+        raise RuntimeError("Form 2 did not come back after the reload")
+
+    # Materials: the first row must hold every value.
+    if FILL_FORM2_MATERIALS and lot and not has_no_material(part.number):
+        raw = get_qc_raw(lot)
+        items = build_items(raw) if raw else []
+        if items:
+            data = items[0]
+            rows = rows_of(ctx, MATERIAL_ROOT)
+            poll(page, lambda: rows.count() > 0, 10)
+            if rows.count() == 0:
+                raise RuntimeError("the Materials row is missing after the reload")
+            row = rows.first
+            texts = row_cell_texts(row)
+            for label, _col, col_id in QC_MATERIAL_COLUMNS:
+                val = data[label]
+                shown = texts.get(col_id, "")
+                if val and val.lower() not in shown.lower():
+                    print(f"    Materials {label}: server has {shown!r}, retyping {val!r}")
+                    fill_cell(ctx, row, col_id, label, val)
+
+    # Processes: every cell must show its value (verify_process_cells retypes what is missing).
+    expected = list(stage_data("f2_proc_expected", list))
+    if expected:
+        still_bad = verify_process_cells(ctx, expected)
+        if still_bad:
+            raise RuntimeError(f"Processes cells still missing: {still_bad}")
+
+    press_escape(page)
+    st = save_fair(page, part.number)
+    print(f"  Save after the repair: {st}")
+    if st not in _SAVED:
+        raise RuntimeError("the save after the repair failed")
+
+
 def run_form2(page, part, status):
     lot = resolve_form2_lot(part)
     _watcher = watch_saves(page)
@@ -1018,17 +1063,26 @@ def run_form2(page, part, status):
             status = "FORM2_SAVED_PARTIAL" if partial else "FORM2_SAVED"
         else:
             print("  Clicking SAVE FAIR after the Form 2 writes...")
+            _test_pause = int(env_str("TEST_PAUSE_BEFORE_FORM2_SAVE", "0") or 0)
+            if _test_pause:
+                print(f"  TEST PAUSE: {_test_pause}s - turn the wifi OFF now.")
+                page.wait_for_timeout(_test_pause * 1000)
             _STAGE["now"] = "SAVE FAIR #1"
             with timed("SAVE FAIR #1"):
                 save_status = save_fair(page, part.number)
             print(f"  Save after writes: {save_status}")
             if save_status not in _SAVED:
+                stage_data("f2_flags", dict)["save_failed"] = True
                 status = "FORM2_SAVE_FAILED"
                 print(
                     "  Form 2 was NOT saved, so Form 3 is not opened (nothing is lost; check the page)."
                 )
                 _remove_watcher(page, _watcher)
                 return status
+            if stage_data("f2_flags", dict).get("save_failed"):
+                # A save failed before: Net-Inspect may have forgotten what it still had to send.
+                repair_form2_after_failed_save(page, part, lot)
+                stage_data("f2_flags", dict)["save_failed"] = False
             status = "FORM2_SAVED_PARTIAL" if partial else "FORM2_SAVED"
             stage_mark(
                 "f2_save", page, persisted=True

@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 
 from checklist import run_checklist
-from form1 import stage_done, stage_mark, wait_ready_to_leave
+from form1 import stage_done, stage_mark, wait_ready_to_leave, is_ni_api
 from login import (
     NEW_TAB_ON_ERROR,
     COL_ID,
@@ -69,7 +69,7 @@ def _reset_track():
 
 def _is_upload_request(req):
     try:
-        if req.method not in WRITE_METHODS or "net-inspect.com" not in req.url:
+        if req.method not in WRITE_METHODS or not is_ni_api(req.url):
             return False
         ctype = (req.headers.get("content-type") or "").lower()
         return "multipart" in ctype or "/documents" in req.url

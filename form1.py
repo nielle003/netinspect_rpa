@@ -44,7 +44,16 @@ from login import (
     settle,
     wait_enabled,
 )
+from urllib.parse import urlparse
 
+
+def is_ni_api(url):
+    """True only for real Net-Inspect API calls (e.g. /api/v1/firstarticles/.../materials).
+    Telemetry (nr-data.net) and SignalR (acknowledgementHub) do not count."""
+    u = urlparse(url)
+    return u.netloc.endswith("net-inspect.com") and "/api/v1/" in u.path
+
+    
 DIALOG_TEXT = "is not set up within"
 # New Vincent Code Start: November 4, 2026
 # After SAVE FAIR is clicked, wait this many seconds before going on, so the save is fully done.
@@ -896,12 +905,13 @@ def save_fair(page, part_number):
 
     def is_save_call(r):
         try:
-            return (
-                r.request.method in ("POST", "PUT", "PATCH")
-                and "net-inspect.com" in r.url
-            )
+            return r.request.method in ("POST", "PUT", "PATCH") and is_ni_api(r.url)
         except Exception:
             return False
+
+    toast_before = STAGE.get("toast_errors", 0)
+    track_requests(page)
+    failed_before = len(STAGE.get("api_failed", []))
 
     clicked, got = False, None
     try:
@@ -913,20 +923,39 @@ def save_fair(page, part_number):
         if not clicked:
             raise
         print("  (no save request seen within 8 s; falling back to checking the page)")
-        bad = invalid_controls(page)
-        if bad:
+        new_fail = STAGE.get("api_failed", [])[failed_before:]
+        if new_fail:
             print(
-                f"  No save request was sent and these fields are marked invalid: {bad}. "
-                "Net-Inspect does not save while a field is invalid."
+                f"  SAVE FAIR: {len(new_fail)} save request(s) FAILED (network?): {new_fail[:3]}"
             )
-            save_screenshot(page, f"fair_save_invalid_{part_number}")
+            save_screenshot(page, f"fair_save_netfail_{part_number}")
             return "FAIR_SAVE_FAILED"
+        bad = invalid_controls(page)
+        print(
+            "  No save request was sent. Most likely nothing changed since the last save "
+            f"(fields Angular marks invalid, usually harmless: {len(bad)})."
+        )
     print("Clicked SAVE FAIR.")
     # New Vincent Code Start: November 4, 2026
     if SAVE_FAIR_DELAY:
         print(f"  Waiting {SAVE_FAIR_DELAY:g} s so the save can finish...")
         page.wait_for_timeout(int(SAVE_FAIR_DELAY * 1000))
+
+
+    new_fail = STAGE.get("api_failed", [])[failed_before:]
+    if new_fail:
+        print(f"SAVE FAIR: {len(new_fail)} save request(s) FAILED (network?): {new_fail[:3]}")
+        save_screenshot(page, f"fair_save_netfail_{part_number}")
+        return "FAIR_SAVE_FAILED"
     # New Vincent Code End: November 4, 2026
+
+
+    if STAGE.get("toast_errors", 0) > toast_before:
+        print(
+            f"SAVE FAIR showed a red error message: {STAGE.get('toast_text', '')[:300]}"
+        )
+        save_screenshot(page, f"fair_save_toast_{part_number}")
+        return "FAIR_SAVE_FAILED"
 
     if got is not None:
         print(
@@ -1002,15 +1031,15 @@ _SHOWN_JS = (
 
 
 def track_requests(page):
-    """Counts save/upload requests (POST/PUT/PATCH/DELETE to net-inspect.com) that have started
-    but not finished. Installed once per page; safe to call again."""
+    """Counts save/upload requests that started but did not finish, and remembers failed ones.
+    Installed once per page; safe to call again."""
     if getattr(page, "_ni_inflight", None) is not None:
         return
     inflight = set()
 
     def started(req):
         try:
-            if req.method in WRITE_METHODS and "net-inspect.com" in req.url:
+            if req.method in WRITE_METHODS and is_ni_api(req.url):
                 inflight.add(req)
         except Exception:
             pass
@@ -1018,9 +1047,21 @@ def track_requests(page):
     def ended(req):
         inflight.discard(req)
 
+    def failed(req):
+        inflight.discard(req)
+        try:
+            if req.method in WRITE_METHODS and is_ni_api(req.url):
+                reason = req.failure
+                reason = reason() if callable(reason) else reason
+                STAGE.setdefault("api_failed", []).append(
+                    f"{req.method} {req.url.split('?')[0][-70:]} -> {reason}"
+                )
+        except Exception:
+            pass
+
     page.on("request", started)
     page.on("requestfinished", ended)
-    page.on("requestfailed", ended)
+    page.on("requestfailed", failed)
     page._ni_inflight = inflight
 
 

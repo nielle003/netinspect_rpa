@@ -1653,32 +1653,45 @@ def apply_deferred_range(page, ctx, part_number):
     # One SAVE FAIR for all maxTyp rows, then on each of them:
     # Tolerance type -> Range Inclusive, Results -> Variable, press +, type the two values.
     rows_waiting = list(_PENDING_RANGE)
-    _PENDING_RANGE.clear()
-    print(
-        f"  Setting Range Inclusive on {len(rows_waiting)} maxTyp row(s) after one SAVE FAIR..."
-    )
-    if not save_fair_and_wait(page, f"{part_number}_range"):
+    if not stage_done("f3_range_saved"):
         print(
-            "  SAVE FAIR failed, so Range Inclusive was NOT set on any row. Check the page."
+            f"  Setting Range Inclusive on {len(rows_waiting)} maxTyp row(s) after one SAVE FAIR..."
         )
-        return False
+        if not save_fair_and_wait(page, f"{part_number}_range"):
+            print(
+                "  SAVE FAIR failed, so Range Inclusive was NOT set on any row. Check the page."
+            )
+            return False
+        stage_mark("f3_range_saved", page)
+    else:
+        print(
+            f"  Range Inclusive: SAVE FAIR already done; retrying {len(rows_waiting)} row(s)."
+        )
     failed = []
     for idx, row in rows_waiting:
-        try:
-            dd = type_dropdown_by_char(ctx, idx + 1)
-            pick_kendo_option(
-                ctx, dd, f"Tolerance type (row {idx + 1})", RANGE_INCLUSIVE_NAME
-            )
-            fill_range_results(ctx, row, idx)
-        except Exception as e:
-            failed.append(idx + 1)
-            print(
-                f"  WARNING: row {idx + 1}: Range Inclusive / Results not finished: {type(e).__name__}: {str(e).strip()[:200]}"
-            )
+        for attempt in range(1, 4):
             try:
-                page.keyboard.press("Escape")
-            except Exception:
-                pass
+                dd = type_dropdown_by_char(ctx, idx + 1)
+                pick_kendo_option(
+                    ctx, dd, f"Tolerance type (row {idx + 1})", RANGE_INCLUSIVE_NAME
+                )
+                fill_range_results(ctx, row, idx)
+                break
+            except Exception as e:
+                print(
+                    f"  row {idx + 1}: Range Inclusive attempt {attempt} of 3 failed: "
+                    f"{type(e).__name__}: {str(e).strip()[:200]}"
+                )
+                try:
+                    page.keyboard.press("Escape")
+                except Exception:
+                    pass
+                if attempt == 3:
+                    failed.append(idx + 1)
+                else:
+                    nap(page, 2000)
+    # Keep only the rows that failed, so a repeat retries just those.
+    _PENDING_RANGE[:] = [(i, r) for i, r in rows_waiting if (i + 1) in failed]
     if failed:
         print(
             f"  Range Inclusive / Results is MISSING on row(s) {failed}; set them by hand or run again."
