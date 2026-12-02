@@ -6,8 +6,9 @@ import time
 from pathlib import Path
 
 from checklist import run_checklist
-from form1 import wait_ready_to_leave
+from form1 import stage_done, stage_mark, wait_ready_to_leave
 from login import (
+    NEW_TAB_ON_ERROR,
     COL_ID,
     COL_LOT_NUMBER,
     COL_PART_NUMBER,
@@ -415,6 +416,20 @@ def upload_documents(page, part):
     if ctx is None:
         return False
 
+    # New Vincent Code Start: December 2, 2026
+    # Resume mode: files that already show on the Documents page (uploaded before the interruption) are not
+    # uploaded again, so no duplicates.
+    if not NEW_TAB_ON_ERROR:
+        left = [f for f in files if not file_shown(page, f.name)]
+        if len(left) < len(files):
+            print(
+                f"  Documents: {len(files) - len(left)} file(s) are already uploaded; {len(left)} left."
+            )
+        if not left:
+            return True
+        files = left
+    # New Vincent Code End: December 2, 2026
+
     before = doc_count(page) or 0
     expected_total = before + len(files)
     stage_dir = tempfile.mkdtemp(prefix="fair_docs_")
@@ -466,6 +481,11 @@ def run_documents(page, part, status):
             "  Documents NOT run: FILL_DOCUMENTS is off. Add FILL_DOCUMENTS=true to .env."
         )
         return run_checklist(page, part, status)
+    # New Vincent Code Start: December 2, 2026
+    if stage_done("documents"):
+        print("  Documents were already uploaded; going on to the Checklist.")
+        return run_checklist(page, part, status)
+    # New Vincent Code End: December 2, 2026
     if not upload_documents(page, part):
         print("  Checklist NOT opened: the document upload did not finish.")
         return "DOCUMENTS_FAILED"
@@ -473,4 +493,5 @@ def run_documents(page, part, status):
         print("  Checklist NOT opened: the Documents page is still busy.")
         return "DOCUMENTS_NOT_READY"
     print("  Documents uploaded. Going on to the Checklist.")
+    stage_mark("documents", page, persisted=True)  # New Vincent Code: December 2, 2026
     return run_checklist(page, part, status)

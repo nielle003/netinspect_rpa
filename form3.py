@@ -11,6 +11,9 @@ from form1 import (
     invalid_controls,  # New Vincent Code: November 14, 2026
     save_fair,
     select_kendo_option,
+    stage_data,
+    stage_done,
+    stage_mark,
 )
 from login import (
     COL_ID,
@@ -1765,6 +1768,13 @@ def run_form3(page, part, status):
         return status
     part_number = FORM3_PART_NUMBER or part.number
 
+    # New Vincent Code Start: December 2, 2026
+    # Resume mode: Form 3 was already filled and saved before the interruption -> go on with the Documents.
+    if stage_done("f3_save"):
+        print("  Form 3 was already filled and saved; continuing with the next step.")
+        return run_documents(page, part, "FORM3_FILLED")
+    # New Vincent Code End: December 2, 2026
+
     # New Vincent Code Start: October 23, 2026
     try:
         total = count_characteristics(part_number)
@@ -1804,18 +1814,38 @@ def run_form3(page, part, status):
     )
     # New Allen Code End: October 26, 2026
 
-    done = 0
-    next_idx = None
-    _PENDING_RANGE.clear()
+    # New Vincent Code Start: December 2, 2026
+    # Resume mode: f3 remembers how many characteristics are done and which row was added but not finished,
+    # so a repeat continues at that characteristic (no new rows for the finished ones, no restart).
+    f3 = stage_data(
+        "f3", lambda: {"done": 0, "next_idx": None, "added_n": None, "idx": None}
+    )
+    done = f3["done"]
+    next_idx = f3["next_idx"]
+    if done == 0 and f3["added_n"] is None:
+        _PENDING_RANGE.clear()
+    # New Vincent Code End: December 2, 2026
     try:
         # New Vincent Code Start: October 23, 2026
         for n, row in enumerate(rows, 1):
+            if n <= f3["done"]:
+                continue  # New Vincent Code: December 2, 2026 (finished before the interruption)
             print(f"  --- Characteristic {n} of {len(rows)} ---")
             t_row = time.time()
-            ctx, idx = add_characteristic_row(page, ctx, next_idx)
+            # New Vincent Code Start: December 2, 2026
+            if f3["added_n"] == n:
+                idx = f3["idx"]
+                print(
+                    f"  Characteristic {n}: its row was already added; filling that row again."
+                )
+            else:
+                ctx, idx = add_characteristic_row(page, ctx, next_idx)
+                f3["added_n"], f3["idx"] = n, idx
             next_idx = idx + 1
             fill_characteristic(ctx, row, idx)
             done += 1
+            f3["done"], f3["next_idx"] = done, next_idx
+            # New Vincent Code End: December 2, 2026
             print(f"  [time] characteristic {n}: {time.time() - t_row:.1f}s")
         # New Vincent Code End: October 23, 2026
     except Exception as e:
@@ -1838,9 +1868,13 @@ def run_form3(page, part, status):
             pass
         return "FORM3_FAILED"
     # New Allen Code Start: October 27, 2026
-    if _PENDING_RANGE and not apply_deferred_range(page, ctx, part.number):
-        save_screenshot(page, f"form3_range_{part.number}")
-        return "FORM3_FAILED"
+    if _PENDING_RANGE and not stage_done(
+        "f3_range"
+    ):  # New Vincent Code: December 2, 2026
+        if not apply_deferred_range(page, ctx, part.number):
+            save_screenshot(page, f"form3_range_{part.number}")
+            return "FORM3_FAILED"
+        stage_mark("f3_range", page)  # New Vincent Code: December 2, 2026
     # New Allen Code End: October 27, 2026
     save_screenshot(page, f"form3_filled_{part.number}")
     # Final step: SAVE FAIR once more so everything typed in Form 3 is stored (the Checklist comes next).
@@ -1854,6 +1888,9 @@ def run_form3(page, part, status):
             return "FORM3_FAILED"
         save_screenshot(page, f"form3_saved_{part.number}")
         print(f"  Form 3: {done} characteristic(s) filled and saved.")
+        stage_mark(
+            "f3_save", page, persisted=True
+        )  # New Vincent Code: December 2, 2026
         # Next: the Checklist tab (checklist.py). It only runs when FILL_CHECKLIST=true in .env;
         # otherwise it just returns the status it was given.
         return run_documents(page, part, "FORM3_FILLED")

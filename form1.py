@@ -1,10 +1,14 @@
 import re
+import sys
 import time
 
 from playwright.sync_api import TimeoutError as PWTimeout
 
 from login import (
     AUTO_REQUEST_YES,
+    NEW_TAB_ON_ERROR,
+    RESUME_MAX_TRIES,
+    wait_until_online,
     CLICK_CREATE_FAIR,
     CUSTOMER,
     DEBUG_FIELDS,
@@ -39,10 +43,7 @@ from login import (
     save_screenshot,
     settle,
     wait_enabled,
-    get_conn,
 )
-
-from notify_not_registered import send_notification
 
 DIALOG_TEXT = "is not set up within"
 # New Vincent Code Start: November 4, 2026
@@ -63,6 +64,76 @@ SUBMIT_NAMES = r"(?i)(submit|send|send request|submit request|request|request pa
 # part from the start (a restart after CREATE FAIR could create a second FAIR).
 CREATE_STATE = {"clicked": False}
 # New Vincent Code End: November 13, 2026
+
+# New Vincent Code Start: December 2, 2026
+# RESUME MEMORY (only used when NEW_TAB_ON_ERROR=false). It lives here because login.py runs as __main__ while the
+# form modules import their own copy of it, but every module imports form1 - so this is the one shared copy.
+#   done      = steps of the current part that are finished (a repeat after an interruption skips them)
+#   persisted = the steps whose result is SAVED in Net-Inspect (they survive a page reload; the others must be redone)
+#   data      = progress inside a step (e.g. how many Form 3 characteristics are filled)
+#   url       = last good page, used to come back after a browser error page / closed tab
+STAGE = {"done": set(), "persisted": set(), "data": {}, "url": "", "tries": {}}
+
+
+def stage_reset():
+    STAGE["done"].clear()
+    STAGE["persisted"].clear()
+    STAGE["data"].clear()
+    STAGE["tries"].clear()
+    STAGE["url"] = ""
+
+
+def stage_done(name):
+    return (not NEW_TAB_ON_ERROR) and name in STAGE["done"]
+
+
+def stage_note_url(page):
+    try:
+        if (
+            page is not None
+            and not page.is_closed()
+            and not page.url.startswith(("about:", "chrome-error:"))
+        ):
+            STAGE["url"] = page.url
+    except Exception:
+        pass
+
+
+def stage_mark(name, page=None, persisted=False):
+    if NEW_TAB_ON_ERROR:
+        return
+    STAGE["done"].add(name)
+    if persisted:
+        STAGE["persisted"].add(name)
+    stage_note_url(page)
+
+
+def stage_data(name, factory):
+    """Progress inside a step. With NEW_TAB_ON_ERROR=true it is always fresh (old behaviour)."""
+    if NEW_TAB_ON_ERROR:
+        return factory()
+    if name not in STAGE["data"]:
+        STAGE["data"][name] = factory()
+    return STAGE["data"][name]
+
+
+def stage_reload():
+    """The page was reloaded: unsaved work is gone, so only the saved (persisted) steps stay done."""
+    STAGE["done"].intersection_update(STAGE["persisted"])
+    STAGE["data"].clear()
+
+
+def stage_wait(label):
+    """A step failed in resume mode: count it, stop the run after RESUME_MAX_TRIES, else wait until online."""
+    STAGE["tries"][label] = STAGE["tries"].get(label, 0) + 1
+    if RESUME_MAX_TRIES and STAGE["tries"][label] >= RESUME_MAX_TRIES:
+        sys.exit(
+            f"Stopped: step '{label}' failed {RESUME_MAX_TRIES} times (RESUME_MAX_TRIES)."
+        )
+    wait_until_online(label)
+
+
+# New Vincent Code End: December 2, 2026
 
 
 def click_nav(ctx, label, roles=("link",), timeout=15000):
@@ -354,12 +425,6 @@ def handle_unknown_part(page, ctx, box, part):
             fill_field(ctx, "Part Name", "Form 1, Field 2", part.name)
         except Exception as e:
             print(f"Could not fill Part Name ({type(e).__name__}).")
-    #nielle added notfication
-    notification = send_notification(get_conn(), part)
-    if notification:
-        print("Notification sent successfully.")
-    else:
-        print("Notification not sent.")
     print("CREATE FAIR not clicked (the part is not at the customer).")
     return status
 

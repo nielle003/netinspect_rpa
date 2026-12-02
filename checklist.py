@@ -8,11 +8,15 @@ from form1 import (
     click_nav,
     click_unsaved_modal_save,
     find_clickable,
+    stage_done,
+    stage_mark,
+    stage_wait,
     track_requests,
     unsaved_modal_shown,
     wait_ready_to_leave,
 )
 from login import (
+    NEW_TAB_ON_ERROR,
     COL_FINISH_STAMP,
     COL_PART_NUMBER,
     DB_TABLE,
@@ -313,6 +317,16 @@ def run_checklist(page, part, status):
             "  Checklist NOT run: FILL_CHECKLIST is off. Add FILL_CHECKLIST=true to .env."
         )
         return status
+
+    # New Vincent Code Start: December 2, 2026
+    # Resume mode: the checklist was already signed and completed before the interruption -> only SIGN ALL
+    # FORMS / SUBMIT are left.
+    if stage_done("checklist_locked"):
+        print(
+            "  Checklist: already signed and completed; continuing with SIGN ALL FORMS / SUBMIT."
+        )
+        return finish_after_lock(page, part, 0, resumed=True)
+    # New Vincent Code End: December 2, 2026
 
     ctx = open_checklist(page, part.number)
     if ctx is None:
@@ -680,39 +694,70 @@ def sign_all_and_submit(page, part_number):
         page
     )  # so the requests started by the clicks below are seen as "busy"
 
-    # Step 1: SIGN ALL FORMS
-    btn = wait_button(page, SIGN_ALL_BUTTON_RE)
-    if btn is None:
-        print("  The SIGN ALL FORMS button was not found (or it is disabled).")
-        save_screenshot(page, f"signall_missing_{part_number}")
-        return False
-    btn.scroll_into_view_if_needed(timeout=T(5000))
-    btn.click(timeout=T(5000))
-    print("Clicked SIGN ALL FORMS.")
+    resume = not NEW_TAB_ON_ERROR  # New Vincent Code: December 2, 2026
 
-    # Step 2: OK in the "Forms 2 and 3 have not been signed/locked" popup
-    if not click_ok_in_dialog(page, SIGN_ALL_DIALOG_RE, "signall", part_number):
-        return False
-    save_screenshot(page, f"signall_done_{part_number}")
-    print("  All forms signed/locked.")
+    # New Vincent Code Start: December 2, 2026
+    # Resume mode: a step that was finished before the interruption is not done twice, and a popup that is
+    # already open is used instead of clicking the button again.
+    if resume and stage_done("sign_all"):
+        print("  SIGN ALL FORMS was already done; going on.")
+    else:
+        # New Vincent Code End: December 2, 2026
+        # Step 1: SIGN ALL FORMS
+        if not (resume and find_dialog(page, SIGN_ALL_DIALOG_RE) is not None):
+            btn = wait_button(page, SIGN_ALL_BUTTON_RE)
+            if btn is None:
+                print("  The SIGN ALL FORMS button was not found (or it is disabled).")
+                save_screenshot(page, f"signall_missing_{part_number}")
+                return False
+            btn.scroll_into_view_if_needed(timeout=T(5000))
+            btn.click(timeout=T(5000))
+            print("Clicked SIGN ALL FORMS.")
+
+        # Step 2: OK in the "Forms 2 and 3 have not been signed/locked" popup
+        if not click_ok_in_dialog(page, SIGN_ALL_DIALOG_RE, "signall", part_number):
+            return False
+        save_screenshot(page, f"signall_done_{part_number}")
+        print("  All forms signed/locked.")
+        stage_mark(
+            "sign_all", page, persisted=True
+        )  # New Vincent Code: December 2, 2026
 
     if not SUBMIT_FAIR:
         print("  Submit NOT run: SUBMIT_FAIR is off.")
         return True
 
-    # Step 3: SUBMIT (it becomes clickable after the forms are signed)
-    submit = wait_button(page, SUBMIT_BUTTON_RE)
-    if submit is None:
-        print("  The SUBMIT button was not found (or it is disabled).")
-        save_screenshot(page, f"submit_missing_{part_number}")
-        return False
-    submit.scroll_into_view_if_needed(timeout=T(5000))
-    submit.click(timeout=T(5000))
-    print("Clicked SUBMIT.")
+    # New Vincent Code Start: December 2, 2026
+    if resume and stage_done("submit_warn"):
+        print(
+            "  SUBMIT and its first popup were already done; going on to the final OK."
+        )
+    else:
+        popup_open = resume and (
+            find_dialog(page, SUBMIT_WARN_DIALOG_RE) is not None
+            or find_dialog(page, SUBMIT_ACK_DIALOG_RE) is not None
+        )
+        # New Vincent Code End: December 2, 2026
+        # Step 3: SUBMIT (it becomes clickable after the forms are signed)
+        if not popup_open:
+            submit = wait_button(page, SUBMIT_BUTTON_RE)
+            if submit is None:
+                print("  The SUBMIT button was not found (or it is disabled).")
+                save_screenshot(page, f"submit_missing_{part_number}")
+                return False
+            submit.scroll_into_view_if_needed(timeout=T(5000))
+            submit.click(timeout=T(5000))
+            print("Clicked SUBMIT.")
 
-    # Step 4a: popup 1 (warning "You will not be able to edit it further"): click OK to reach popup 2.
-    if not click_ok_in_dialog(page, SUBMIT_WARN_DIALOG_RE, "submit_warn", part_number):
-        return False
+        # Step 4a: popup 1 (warning "You will not be able to edit it further"): click OK to reach popup 2.
+        if not (resume and find_dialog(page, SUBMIT_ACK_DIALOG_RE) is not None):
+            if not click_ok_in_dialog(
+                page, SUBMIT_WARN_DIALOG_RE, "submit_warn", part_number
+            ):
+                return False
+        stage_mark(
+            "submit_warn", page, persisted=True
+        )  # New Vincent Code: December 2, 2026
 
     # Step 4b: popup 2 (Comments + acknowledgement + final OK). Dry run unless SUBMIT_CLICK_OK=true.
     result = click_ok_in_dialog(
@@ -895,22 +940,40 @@ def sign_and_complete(page, ctx, part, done, na_set):
         return "CHECKLIST_FAILED"
     # New Vincent Code End: November 14, 2026
 
-    save_screenshot(page, f"checklist_completed_{part.number}")
-    print(f"  Checklist: {done} questions answered, signed and completed.")
+    stage_mark(
+        "checklist_locked", page, persisted=True
+    )  # New Vincent Code: December 2, 2026
+    return finish_after_lock(page, part, done)
+
+
+# New Vincent Code Start: December 2, 2026
+def finish_after_lock(page, part, done, resumed=False):
+    """After the checklist is locked: back to Form 1, SIGN ALL FORMS, SUBMIT. In resume mode this repeats
+    (waiting for the connection) until it worked, without touching the checklist again.
+    """
+    if not resumed:
+        save_screenshot(page, f"checklist_completed_{part.number}")
+        print(f"  Checklist: {done} questions answered, signed and completed.")
     # Signed: now go back to the Form 1 tab.
-    # New Vincent Code Start: November 4, 2026
     handle_unsaved_modal(page, "after COMPLETE CHECKLIST")
-    # New Vincent Code Start: November 5, 2026
     # FAIR_SUBMITTED is returned only when SIGN ALL FORMS and SUBMIT both worked (login.py sets
     # isFinish = 1 and finishRemarks = RPA for that status). Any other outcome stays CHECKLIST_COMPLETED,
     # so isFinish stays 0.
-    submitted = False
-    if go_to_form_1(page, part.number):
-        submitted = sign_all_and_submit(page, part.number)
-    # New Vincent Code End: November 5, 2026
-    # New Vincent Code End: November 4, 2026
+    while True:
+        submitted = False
+        if go_to_form_1(page, part.number):
+            submitted = sign_all_and_submit(page, part.number)
+        if submitted or NEW_TAB_ON_ERROR or not SIGN_ALL_FORMS:
+            break
+        print(
+            "  SIGN ALL FORMS / SUBMIT did not finish; waiting, then continuing at the same step..."
+        )
+        stage_wait("Sign all forms / submit")
     if submitted == "DRY_RUN":
         return "FAIR_READY_TO_SUBMIT"
     if submitted and SUBMIT_FAIR:
         return "FAIR_SUBMITTED"
     return "CHECKLIST_COMPLETED"
+
+
+# New Vincent Code End: December 2, 2026

@@ -18,7 +18,12 @@ import re
 import time
 
 
+from form1 import stage_data
 from login import (
+    DB_CONN_ERRORS,
+    NEW_TAB_ON_ERROR,
+    RESUME_MAX_TRIES,
+    wait_until_online,
     COL_ID,
     COL_PART_NAME,
     COL_PART_NUMBER,
@@ -226,12 +231,29 @@ def _close_conn():
 
 
 def _sql(sql, params=None, fetch="all"):
-    cur = _conn().cursor(dictionary=True, buffered=True)
-    try:
-        cur.execute(sql, params or ())
-        return cur.fetchone() if fetch == "one" else cur.fetchall()
-    finally:
-        cur.close()
+    # New Vincent Code Start: December 2, 2026
+    # NEW_TAB_ON_ERROR=false: if the database connection drops, wait and repeat the SAME query (never skip it).
+    tries = 0
+    while True:
+        try:
+            cur = _conn().cursor(dictionary=True, buffered=True)
+            try:
+                cur.execute(sql, params or ())
+                return cur.fetchone() if fetch == "one" else cur.fetchall()
+            finally:
+                cur.close()
+        except DB_CONN_ERRORS as e:
+            tries += 1
+            if NEW_TAB_ON_ERROR or (RESUME_MAX_TRIES and tries >= RESUME_MAX_TRIES):
+                raise
+            print(
+                f"  DATABASE connection problem ({type(e).__name__}: {str(e).strip()[:150]}). "
+                "Repeating the same query when it is back..."
+            )
+            _close_conn()
+            wait_until_online("database (Part Number Index)")
+            time.sleep(2)
+    # New Vincent Code End: December 2, 2026
 
 
 def _val(row, key):
@@ -1942,28 +1964,46 @@ def _fill_rows(page, subs):
 
     failed = []
 
+    # New Vincent Code Start: December 2, 2026
+    # Resume mode: state[number] = "ok" (finished) or the row index of a row that was added but not finished.
+    # A repeat after an interruption skips the finished sub-parts and refills the unfinished row, so no
+    # second row is added.
+    state = stage_data("part_index_rows", dict)
+    # New Vincent Code End: December 2, 2026
+
     for n, (number, name, batch, supplier) in enumerate(subs, 1):
 
         print(f"  --- Sub-part {n} of {len(subs)}: {number} ---")
 
-        before = rows_of(grid).count()
+        # New Vincent Code Start: December 2, 2026
+        known = state.get(number)
+        if known == "ok":
+            print(f"  {number}: already done before the interruption; skipped.")
+            continue
+        if isinstance(known, int):
+            ri = known
+            print(f"  {number}: its row was already added; filling that row again.")
+        else:
+            # New Vincent Code End: December 2, 2026
+            before = rows_of(grid).count()
 
-        _NET_STAGE["now"] = f"{number}: + Add Part"
+            _NET_STAGE["now"] = f"{number}: + Add Part"
 
-        click_add_part(ctx, heading)
+            click_add_part(ctx, heading)
 
-        # The Detail FAIR confirmation shows only on the first Add Part, so later rows
-        # only do a very short check (in case it shows again) instead of waiting.
+            # The Detail FAIR confirmation shows only on the first Add Part, so later rows
+            # only do a very short check (in case it shows again) instead of waiting.
 
-        click_modal_ok(page, seconds=5 if n == 1 else 0.5, quiet=n > 1)
+            click_modal_ok(page, seconds=5 if n == 1 else 0.5, quiet=n > 1)
 
-        if not poll(page, lambda: rows_of(grid).count() > before, 10):
+            if not poll(page, lambda: rows_of(grid).count() > before, 10):
 
-            raise RuntimeError(
-                "clicked + Add Part but no new row appeared in the Part Number Index"
-            )
+                raise RuntimeError(
+                    "clicked + Add Part but no new row appeared in the Part Number Index"
+                )
 
-        ri = before  # new rows are added at the bottom
+            ri = before  # new rows are added at the bottom
+            state[number] = ri  # New Vincent Code: December 2, 2026
 
         auto = bool(AUTO_FAIR_PREFIX and number.startswith(AUTO_FAIR_PREFIX))
 
@@ -1978,6 +2018,8 @@ def _fill_rows(page, subs):
             fill_part_name(ctx, grid, ri, name)
 
             print(f"  {number}: FAIR Identifier is automatic; left as the form set it.")
+
+            state[number] = "ok"  # New Vincent Code: December 2, 2026
 
             continue
 
@@ -2045,6 +2087,10 @@ def _fill_rows(page, subs):
         if problems:
 
             failed.append(f"{number} ({', '.join(problems)})")
+
+        else:
+
+            state[number] = "ok"  # New Vincent Code: December 2, 2026
 
     if failed:
 

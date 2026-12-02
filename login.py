@@ -94,6 +94,18 @@ UPDATE_FINISHED = env_bool("UPDATE_FINISHED", False)
 FINISHED_STATUSES = set(env_list("FINISHED_STATUSES")) or {"FAIR_SUBMITTED"}
 # near FINISHED_STATUSES
 REUSE_STATUSES = set(env_list("REUSE_STATUSES")) or {"FAIR_SUBMITTED"}
+# New Vincent Code Start: December 1, 2026
+# NEW_TAB_ON_ERROR (one switch for everything that goes wrong: internet down, database/SQL connection lost, step failed):
+#   true  = old behaviour: the failed tab stays open, a NEW tab is opened and the SAME part is restarted from the
+#           start (up to PART_MAX_ATTEMPTS); if it still fails the script goes on to the next part number.
+#   false = RESUME mode: no new tab, no restart from the start, no skipping. The script waits until the internet
+#           and the database are back, then continues in the SAME tab at the step that stopped, until the part
+#           is done. (Ctrl+C to stop.)
+NEW_TAB_ON_ERROR = env_bool("NEW_TAB_ON_ERROR", True)
+# RESUME_MAX_TRIES: safety valve for resume mode. 0 = never give up. N = stop the whole run after N failed tries of
+# the same step (so a real bug cannot loop forever when you leave it unattended).
+RESUME_MAX_TRIES = max(0, int(env_str("RESUME_MAX_TRIES", "0")))
+# New Vincent Code End: December 1, 2026
 
 # New Vincent Code Start: November 13, 2026
 # Retry settings.
@@ -427,6 +439,26 @@ def log_end_part(part, status):
         fh.write(f"OUTCOME         : {outcome}\n")
         fh.write(f"MEANING         : {meaning}\n")
         fh.write(f"SNACKBAR ERRORS : {_LOG['snackbars']}\n")
+        # New Vincent Code Start: December 2, 2026
+        try:
+            import form1
+
+            events = form1.STAGE.get("events", [])
+            total = sum(e["seconds"] for e in events)
+            fh.write(
+                f"INTERRUPTIONS   : {len(events)}"
+                + (f" (down {_fmt_secs(total)} in total)" if events else "")
+                + "\n"
+            )
+            for k, e in enumerate(events, 1):
+                fh.write(
+                    f"  {k}. stopped {e['stopped']:%H:%M:%S} -> resumed {e['resumed']:%H:%M:%S} "
+                    f"({_fmt_secs(e['seconds'])}) | {e['reason']}\n"
+                )
+            form1.STAGE["events"] = []
+        except Exception:
+            pass
+        # New Vincent Code End: December 2, 2026
         fh.write(f"FINISHED        : {datetime.now():%Y-%m-%d %H:%M:%S}\n")
         fh.write("=" * 60 + "\n")
         fh.close()
@@ -646,7 +678,7 @@ def get_conn():
     )
 
 
-def run_sql(sql, params=None, fetch="all", write=False):
+def _run_sql_once(sql, params=None, fetch="all", write=False):
     conn = get_conn()
     try:
         cur = conn.cursor(dictionary=True)
@@ -662,6 +694,116 @@ def run_sql(sql, params=None, fetch="all", write=False):
         return result
     finally:
         conn.close()
+
+
+# New Vincent Code Start: December 1, 2026
+DB_CONN_ERRORS = (
+    mysql.connector.errors.OperationalError,
+    mysql.connector.errors.InterfaceError,
+    OSError,
+)
+
+
+def _internet_ok(host="www.net-inspect.com", port=443, timeout=5):
+    try:
+        socket.create_connection((host, port), timeout=timeout).close()
+        return True
+    except OSError:
+        return False
+
+
+def _db_ok():
+    try:
+        get_conn().close()
+        return True
+    except Exception:
+        return False
+
+
+def _fmt_secs(sec):
+    sec = int(sec)
+    h, rest = divmod(sec, 3600)
+    m, sc = divmod(rest, 60)
+    return (f"{h}h " if h else "") + (f"{m}m " if h or m else "") + f"{sc}s"
+
+
+def _record_interruption(reason, stopped, resumed, seconds):
+    """Keep the interruption so log_end_part() can list it in the part's log. form1 is imported late on purpose:
+    login.py runs as __main__ and the form modules use their own copy of it, but they all share form1.
+    """
+    try:
+        import form1
+
+        form1.STAGE.setdefault("events", []).append(
+            {
+                "reason": reason,
+                "stopped": stopped,
+                "resumed": resumed,
+                "seconds": seconds,
+            }
+        )
+    except Exception:
+        pass
+
+
+def wait_until_online(reason=""):
+    """Block until the internet (Net-Inspect) AND the database both answer.
+    Writes an INTERRUPTED line (when it stopped) and a RESUMED line (when it came back) to the screen and the log.
+    """
+    net, db = _internet_ok(), _db_ok()
+    if net and db:
+        print(
+            f"  (connection check OK at {datetime.now():%H:%M:%S} - {reason or 'error'}: "
+            "the failure was not a lost connection; repeating the step)"
+        )
+        return
+    stopped = datetime.now()
+    start = time.time()
+    print(
+        f"\n  *** INTERRUPTED {stopped:%Y-%m-%d %H:%M:%S} | {reason or 'error'} | "
+        f"internet {'OK' if net else 'DOWN'}, database {'OK' if db else 'DOWN'} ***"
+    )
+    last_msg = 0
+    while True:
+        time.sleep(5)
+        net, db = _internet_ok(), _db_ok()
+        if net and db:
+            break
+        waited = int(time.time() - start)
+        if waited - last_msg >= 30:
+            last_msg = waited
+            print(
+                f"  Still waiting ({reason or 'error'}): internet {'OK' if net else 'DOWN'}, "
+                f"database {'OK' if db else 'DOWN'} - {_fmt_secs(waited)} so far..."
+            )
+    resumed = datetime.now()
+    seconds = time.time() - start
+    print(
+        f"  *** RESUMED {resumed:%Y-%m-%d %H:%M:%S} | {reason or 'error'} | stopped {stopped:%H:%M:%S} | "
+        f"down {_fmt_secs(seconds)} | continuing at the same step ***\n"
+    )
+    _record_interruption(reason or "error", stopped, resumed, seconds)
+
+
+def run_sql(sql, params=None, fetch="all", write=False):
+    """NEW_TAB_ON_ERROR=false: if the database connection drops, wait and repeat the SAME query (never skip it)."""
+    tries = 0
+    while True:
+        try:
+            return _run_sql_once(sql, params, fetch, write)
+        except DB_CONN_ERRORS as e:
+            tries += 1
+            if NEW_TAB_ON_ERROR or (RESUME_MAX_TRIES and tries >= RESUME_MAX_TRIES):
+                raise
+            print(
+                f"  DATABASE connection problem ({type(e).__name__}: {str(e).strip()[:150]}). "
+                "Repeating the same query when it is back..."
+            )
+            wait_until_online("database")
+            time.sleep(2)
+
+
+# New Vincent Code End: December 1, 2026
 
 
 def check_columns():
@@ -1147,18 +1289,14 @@ def open_browser(p):
         context = browser.contexts[0]
         page = context.pages[0] if context.pages else context.new_page()
     else:
-        launch_args = [
-            "--start-maximized",
-            "--force-device-scale-factor=0.75",
-            "--high-dpi-support=1",
-        ]
-        # Docker has no window manager, so set the window size explicitly.
-        if env_str("WINDOW_SIZE"):
-            launch_args += [
-                f"--window-size={env_str('WINDOW_SIZE')}",
-                "--window-position=0,0",
-            ]
-        browser = p.chromium.launch(headless=False, args=launch_args)
+        browser = p.chromium.launch(
+            headless=False,
+            args=[
+                "--start-maximized",
+                "--force-device-scale-factor=0.75",
+                "--high-dpi-support=1",
+            ],
+        )
     state = SESSION_FILE if SESSION_FILE and Path(SESSION_FILE).exists() else None
     context = browser.new_context(no_viewport=True, storage_state=state)
     if state:
@@ -1279,6 +1417,240 @@ def leave_current_fair(page):
         pass
 
 
+# New Vincent Code Start: December 1, 2026
+def run_part_resume(context, browser, page, part, n, results):
+    """NEW_TAB_ON_ERROR=false. Runs one part in ONE tab, step by step. When a step fails (internet, database, page error)
+    it waits until everything answers again and repeats ONLY that step - it never opens a new tab, never restarts the
+    part from the start and never skips it. The form modules (form1/2/3, documents, checklist, part index) remember
+    their own finished sub-steps in form1.STAGE, so a repeat also continues inside them where they stopped.
+    Returns the tab that is in use."""
+    import form1
+    import form2
+
+    form1.stage_reset()
+    done = set()  # steps of this file that are finished
+    saved = {
+        "open",
+        "create",
+        "save",
+    }  # steps whose result is saved in Net-Inspect (they survive a page reload)
+    tries = {}
+
+    def restore():
+        """After an interruption: make sure the tab shows a real page again."""
+        nonlocal page
+        reloaded = False
+        if page.is_closed():
+            print("  The tab was closed by the failure; opening one tab to continue.")
+            page = context.new_page()
+            reloaded = True
+        elif page.url.startswith("chrome-error:"):
+            print(
+                "  The tab shows a browser error page; going back to the last good page."
+            )
+            reloaded = True
+        if reloaded:
+            target = form1.STAGE["url"]
+            if target:
+                page.goto(target)
+                settle(page)
+            form1.stage_reload()
+            done.intersection_update(saved)
+            print(
+                "  Page reloaded: steps that were not saved yet will be redone; saved steps stay done."
+            )
+
+    def count_try(label, last):
+        tries[label] = tries.get(label, 0) + 1
+        if RESUME_MAX_TRIES and tries[label] >= RESUME_MAX_TRIES:
+            log_end_part(part, last)
+            sys.exit(
+                f"Stopped at part {part.number}: step '{label}' failed {RESUME_MAX_TRIES} times (RESUME_MAX_TRIES)."
+            )
+
+    def guarded(label, fn, after_create_unsafe=False):
+        """Run fn(); if it raises, wait until online and repeat the same step."""
+        while True:
+            try:
+                return fn()
+            except Exception as e:
+                print(
+                    f"\n  STEP '{label}' stopped: {type(e).__name__}: {str(e).strip()[:300]}"
+                )
+                try:
+                    save_screenshot(page, f"error_{part.number}_{safe_name(label)}")
+                except Exception:
+                    pass
+                if (
+                    after_create_unsafe
+                    and form1.CREATE_STATE["clicked"]
+                    and not RETRY_AFTER_CREATE
+                ):
+                    log_end_part(part, "ERROR")
+                    sys.exit(
+                        f"Stopped at part {part.number}: CREATE FAIR was already clicked and the result is unknown, "
+                        "so repeating it could create a second FAIR. Check Net-Inspect, then run again "
+                        "(or set RETRY_AFTER_CREATE=true)."
+                    )
+                count_try(label, "ERROR")
+                wait_until_online(label)
+                restore()
+                print(f"  Continuing step '{label}' in the same tab...")
+
+    def step(label, fn, ok, always_retry_unless_ok=False, after_create_unsafe=False):
+        """Repeat one step until it returns `ok`, or a final status (one that is not a failure)."""
+        while True:
+            status = guarded(label, fn, after_create_unsafe)
+            if status == ok:
+                return status
+            if status in RETRY_STATUSES or always_retry_unless_ok:
+                print(f"  STEP '{label}' ended as {status}; repeating this step only.")
+                if (
+                    after_create_unsafe
+                    and form1.CREATE_STATE["clicked"]
+                    and not RETRY_AFTER_CREATE
+                ):
+                    log_end_part(part, status)
+                    sys.exit(
+                        f"Stopped at part {part.number}: CREATE FAIR was clicked but not confirmed. "
+                        "Check Net-Inspect first (or set RETRY_AFTER_CREATE=true)."
+                    )
+                count_try(label, status)
+                wait_until_online(label)
+                restore()
+                continue
+            return status
+
+    def open_create():
+        nonlocal page
+        if n == 1:
+            form1.go_to_fai(page)
+            form1.open_create_fair_tab(page)
+            return "OPENED"
+        leave_current_fair(page)
+        if page.is_closed():
+            page = context.new_page()
+        page.goto(CREATE_FAIR_URL)
+        set_browser_zoom_75(browser, page)
+        settle(page)
+        page.wait_for_timeout(800)
+        set_browser_zoom_75(browser, page)
+        settle(page)
+        page.wait_for_timeout(800)
+        return "OPENED"
+
+    status = None
+    while True:
+        if "open" not in done:
+            step(
+                "Open Create FAIR page",
+                open_create,
+                "OPENED",
+                always_retry_unless_ok=True,
+            )
+            done.add("open")
+            form1.stage_note_url(page)
+            continue
+        if "create" not in done:
+            with timed("Create FAIR form (dropdowns, part check, CREATE FAIR)"):
+                status = step(
+                    "Create FAIR",
+                    lambda: form1.fill_form(page, part),
+                    "FAIR_CREATED",
+                    after_create_unsafe=True,
+                )
+            if status != "FAIR_CREATED":
+                break
+            done.add("create")
+            form1.stage_note_url(page)
+            if not FILL_EXTRA_FIELDS:
+                break
+            continue
+        if "extra" not in done:
+            with timed("Form 1 extra fields"):
+                status = step(
+                    "Form 1 extra fields",
+                    lambda: form1.fill_extra_fields(page, part),
+                    "FAIR_FILLED",
+                    always_retry_unless_ok=True,
+                )
+            done.add("extra")
+            continue
+        if "index" not in done:
+            import part_index
+
+            with timed("Part Number Index (sub-parts)"):
+                status = step(
+                    "Part Number Index",
+                    lambda: part_index.run_part_index(page, part, "FAIR_FILLED"),
+                    "FAIR_FILLED",
+                )
+            if status != "FAIR_FILLED":
+                break
+            done.add("index")
+            continue
+        if CLICK_SAVE_FAIR:
+            if "save" not in done:
+                with timed("SAVE FAIR + open Form 2"):
+                    status = step(
+                        "SAVE FAIR + open Form 2",
+                        lambda: form1.save_and_open_form_2(page, part.number),
+                        "FAIR_SAVED_FORM2",
+                        always_retry_unless_ok=True,
+                    )
+                done.add("save")
+                form1.stage_note_url(page)
+                continue
+            form2_status = "FAIR_SAVED_FORM2"
+        elif WANT_FORM2:
+            if "save" not in done:
+                status = step(
+                    "Open Form 2",
+                    lambda: (
+                        "FAIR_FORM2_OPENED"
+                        if form1.open_form_2(page, part.number)
+                        else "FAIR_FORM2_UNCONFIRMED"
+                    ),
+                    "FAIR_FORM2_OPENED",
+                    always_retry_unless_ok=True,
+                )
+                done.add("save")
+                form1.stage_note_url(page)
+                continue
+            form2_status = "FAIR_FORM2_OPENED"
+        else:
+            break  # nothing more to do: the status stays FAIR_FILLED
+        # Form 2 -> Form 3 -> Documents -> Checklist -> SIGN ALL FORMS -> SUBMIT. The modules remember their
+        # own finished sub-steps, so every repeat of this call continues where it stopped.
+        with timed("Form 2 (fill + save + upload)"):
+            status = step(
+                "Form 2 and the steps after it",
+                lambda: form2.run_form2(page, part, form2_status),
+                "__never__",
+            )
+        break
+
+    # same finished-update as run_part()
+    if UPDATE_FINISHED and COL_FINISHED and status in FINISHED_STATUSES:
+        changed = mark_part_finished(
+            part.number
+        )  # run_sql waits for the database by itself
+        remarks = (
+            f", {COL_FINISH_REMARKS} = {FINISH_REMARKS_VALUE}"
+            if COL_FINISH_REMARKS
+            else ""
+        )
+        print(
+            f"DATABASE UPDATED: {COL_FINISHED} = {FINISHED_VALUE}{remarks} for part {part.number} "
+            f"({changed} row(s) changed)."
+        )
+    results.append((part.number, status))
+    return page
+
+
+# New Vincent Code End: December 1, 2026
+
+
 def main():
     import form1
 
@@ -1332,14 +1704,26 @@ def main():
                     )
                 except Exception as e:
                     print("START STAMP FAILED:", type(e).__name__, str(e).strip()[:300])
+            # New Vincent Code Start: December 1, 2026
+            if not NEW_TAB_ON_ERROR:
+                page = run_part_resume(context, browser, page, part, n, results)
+                log_end_part(part, results[-1][1])
+                if n < len(parts):
+                    pause("Press Enter for the next part...")
+                continue
+            # New Vincent Code End: December 1, 2026
             try:
                 if n == 1:
                     form1.go_to_fai(page)
                     form1.open_create_fair_tab(page)
                 else:
                     prev_status = results[-1][1] if results else "ERROR"
+                    # New Vincent Code Start: December 1, 2026
                     if prev_status in REUSE_STATUSES:
                         leave_current_fair(page)  # clean finish: reuse this tab
+                        if page.is_closed():
+                            page = context.new_page()
+                    # New Vincent Code End: December 1, 2026
                     else:
                         print(
                             f"  Previous part ended as {prev_status}: keeping its tab, opening a new one."
@@ -1374,7 +1758,8 @@ def main():
                 attempt += 1
                 print(
                     f"\n  RETRY: {part.number} (lot {part.lot or '-'}) from the start, "
-                    f"attempt {attempt} of {PART_MAX_ATTEMPTS} (last result: {results[-1][1]})."
+                    f"attempt {attempt} of "
+                    f"{PART_MAX_ATTEMPTS} (last result: {results[-1][1]})."
                 )
                 results.pop()
                 try:

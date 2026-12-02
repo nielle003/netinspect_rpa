@@ -5,7 +5,7 @@ from pathlib import Path
 
 from playwright.sync_api import TimeoutError as PWTimeout
 
-from form1 import save_fair
+from form1 import save_fair, stage_data, stage_done, stage_mark
 from login import (
     CERT_FOLDER,
     COL_QC_LOT,
@@ -624,7 +624,11 @@ def fill_form2_materials(page, part_number, lot_number):
             except Exception as e:
                 print(f"  (could not save the row HTML: {type(e).__name__})")
 
-    if rows.count() and FORM2_OVERWRITE_FIRST_ROW:
+    # New Vincent Code Start: December 2, 2026
+    # Resume mode: the Materials row was already added before the interruption -> fill that same row again.
+    resume_row = stage_done("f2_mat_row") and rows.count() > 0
+    # New Vincent Code End: December 2, 2026
+    if rows.count() and (FORM2_OVERWRITE_FIRST_ROW or resume_row):
         row = rows.first
         print(
             f"  A Materials row already exists and will be overwritten: {cell_shows(row)!r}"
@@ -640,6 +644,7 @@ def fill_form2_materials(page, part_number, lot_number):
             "See screenshots/debug_form2_materials_after_add.html",
         )
         print("  Clicked + ADD MATERIAL.")
+        stage_mark("f2_mat_row", page)  # New Vincent Code: December 2, 2026
         row = rows.last
 
     cells = [
@@ -867,14 +872,24 @@ def fill_form2_processes(page, part_number, lot_number):
         todo.append((pos, values))
     print(f"  Adding {len(todo)} Processes row(s)...")
     _STAGE["now"] = "Processes add rows"
-    first_idx = add_grid_rows(
-        ctx,
-        rows,
-        PROCESS_ROOT,
-        "add process",
-        len(todo),
-        ("Processes", "Inspections"),
-    )
+    # New Vincent Code Start: December 2, 2026
+    # Resume mode: the rows were already added before the interruption -> fill those rows, do not add again.
+    if stage_done("f2_proc_rows") and rows.count() >= len(todo):
+        first_idx = rows.count() - len(todo)
+        print(
+            f"  The {len(todo)} Processes row(s) are already on the page; filling them again."
+        )
+    else:
+        first_idx = add_grid_rows(
+            ctx,
+            rows,
+            PROCESS_ROOT,
+            "add process",
+            len(todo),
+            ("Processes", "Inspections"),
+        )
+        stage_mark("f2_proc_rows", page)
+    # New Vincent Code End: December 2, 2026
     for k, (pos, values) in enumerate(todo):
         before = first_idx + k
         row = grid_row(ctx, PROCESS_ROOT, before)
@@ -962,19 +977,27 @@ _SAVED = ("FAIR_SAVED", "FAIR_SAVED_UNVERIFIED")
 def run_form2(page, part, status):
     lot = resolve_form2_lot(part)
     _watcher = watch_saves(page)
-    mat = proc = None
+    # New Vincent Code Start: December 2, 2026
+    # Resume mode (NEW_TAB_ON_ERROR=false): a repeat after an interruption skips what is already done.
+    res = stage_data("f2_res", dict)
+    mat, proc = res.get("mat"), res.get("proc")
+    # New Vincent Code End: December 2, 2026
     ATTACHED_PDFS.clear()
-    if FILL_FORM2_MATERIALS:
+    if FILL_FORM2_MATERIALS and not stage_done("f2_materials"):
         _STAGE["now"] = "Materials fill"
         with timed("Form 2 Materials fill"):
             mat = fill_form2_materials(page, part.number, lot)
         print(f"  Materials result: {mat}")
-    if FILL_FORM2_PROCESSES:
+        res["mat"] = mat
+        stage_mark("f2_materials", page)
+    if FILL_FORM2_PROCESSES and not stage_done("f2_processes"):
         _STAGE["now"] = "Processes fill"
         with timed("Form 2 Processes fill"):
             proc = fill_form2_processes(page, part.number, lot)
         print(f"  Processes result: {proc}")
-    else:
+        res["proc"] = proc
+        stage_mark("f2_processes", page)
+    elif not FILL_FORM2_PROCESSES:
         print(
             "  Processes NOT filled: FILL_FORM2_PROCESSES is off. Add FILL_FORM2_PROCESSES=true to .env."
         )
@@ -988,19 +1011,28 @@ def run_form2(page, part, status):
             )
 
         # Save 1: after the Form 2 writes.
-        print("  Clicking SAVE FAIR after the Form 2 writes...")
-        _STAGE["now"] = "SAVE FAIR #1"
-        with timed("SAVE FAIR #1"):
-            save_status = save_fair(page, part.number)
-        print(f"  Save after writes: {save_status}")
-        if save_status not in _SAVED:
-            status = "FORM2_SAVE_FAILED"
+        if stage_done("f2_save"):
             print(
-                "  Form 2 was NOT saved, so Form 3 is not opened (nothing is lost; check the page)."
+                "  Form 2 was already saved before the interruption; not saving again."
             )
-            _remove_watcher(page, _watcher)
-            return status
-        status = "FORM2_SAVED_PARTIAL" if partial else "FORM2_SAVED"
+            status = "FORM2_SAVED_PARTIAL" if partial else "FORM2_SAVED"
+        else:
+            print("  Clicking SAVE FAIR after the Form 2 writes...")
+            _STAGE["now"] = "SAVE FAIR #1"
+            with timed("SAVE FAIR #1"):
+                save_status = save_fair(page, part.number)
+            print(f"  Save after writes: {save_status}")
+            if save_status not in _SAVED:
+                status = "FORM2_SAVE_FAILED"
+                print(
+                    "  Form 2 was NOT saved, so Form 3 is not opened (nothing is lost; check the page)."
+                )
+                _remove_watcher(page, _watcher)
+                return status
+            status = "FORM2_SAVED_PARTIAL" if partial else "FORM2_SAVED"
+            stage_mark(
+                "f2_save", page, persisted=True
+            )  # New Vincent Code: December 2, 2026
     _remove_watcher(page, _watcher)
     # Do not click the Form 3 tab while Form 2 is unsaved or saving.
     from form1 import wait_ready_to_leave
