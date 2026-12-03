@@ -43,8 +43,10 @@ from login import (
     save_screenshot,
     settle,
     wait_enabled,
+    get_conn
 )
 from urllib.parse import urlparse
+from notify_not_registered import send_notification
 
 
 def is_ni_api(url):
@@ -434,6 +436,12 @@ def handle_unknown_part(page, ctx, box, part):
             fill_field(ctx, "Part Name", "Form 1, Field 2", part.name)
         except Exception as e:
             print(f"Could not fill Part Name ({type(e).__name__}).")
+    #nielle added notfication
+    notification = send_notification(get_conn(), part)
+    if notification:
+        print("Notification sent successfully.")
+    else:
+        print("Notification not sent.")
     print("CREATE FAIR not clicked (the part is not at the customer).")
     return status
 
